@@ -1,0 +1,250 @@
+# Plain Ruby test script (no gems required).
+require 'json'
+require 'fileutils'
+require 'tmpdir'
+
+$LOAD_PATH.unshift(File.expand_path('../extension', __dir__))
+require 'atelier_bridge'
+
+$failures = []
+$count = 0
+
+def check(name)
+  $count += 1
+  yield
+  puts "ok - #{name}"
+rescue => e
+  $failures << [name, e]
+  puts "FAIL - #{name}: #{e.class}: #{e.message}"
+  puts e.backtrace.first(6).map { |l| "    #{l}" }.join("\n")
+end
+
+StubVec = Struct.new(:x, :y, :z)
+StubBounds = Struct.new(:min, :max)
+StubLayer = Struct.new(:name)
+
+class StubMaterial
+  attr_reader :name
+  def initialize(name); @name = name; end
+end
+
+class StubDict
+  attr_reader :name
+  def initialize(name, pairs); @name = name; @pairs = pairs; end
+  def each_pair(&b); @pairs.each(&b); end
+end
+
+class StubDefinition
+  attr_reader :name, :entities
+  def initialize(name, entities); @name = name; @entities = entities; end
+end
+
+class StubEntity
+  attr_accessor :typename, :persistent_id, :bounds, :layer, :material, :name,
+                :definition, :entities, :attribute_dictionaries
+
+  def initialize(typename:, persistent_id: 0, bounds: nil, layer: nil, material: nil,
+                 name: nil, definition: nil, entities: nil, attribute_dictionaries: nil)
+    @typename = typename
+    @persistent_id = persistent_id
+    @bounds = bounds
+    @layer = layer
+    @material = material
+    @name = name
+    @definition = definition
+    @entities = entities
+    @attribute_dictionaries = attribute_dictionaries
+  end
+end
+
+class StubModel
+  attr_accessor :entities, :title, :path, :layers, :materials, :pages, :selection, :bounds
+
+  def initialize(entities:, title: 'Kitchen', path: nil, layers: [], materials: [],
+                 pages: [], selection: [], bounds: nil)
+    @entities = entities
+    @title = title
+    @path = path
+    @layers = layers
+    @materials = materials
+    @pages = pages
+    @selection = selection
+    @bounds = bounds
+  end
+end
+
+class StubAdapter
+  attr_reader :model
+  def initialize(model); @model = model; end
+  def active_model; @model; end
+  def app_version; '24.0.594'; end
+end
+
+def bounds_in(min, max)
+  StubBounds.new(StubVec.new(*min), StubVec.new(*max))
+end
+
+ZERO = bounds_in([0, 0, 0], [0, 0, 0])
+
+def build_fixture(model_overrides = {})
+  door_def_face = StubEntity.new(typename: 'Face', persistent_id: 201, bounds: ZERO, layer: StubLayer.new('A-Wall'))
+  door_def = StubDefinition.new('DoorDef', [door_def_face])
+
+  wall_child = StubEntity.new(typename: 'Face', persistent_id: 103, bounds: ZERO)
+  dicts = (1..11).map { |i| StubDict.new("Dict#{i}", { 'note' => 'v' * 2000 }) }
+  group = StubEntity.new(
+    typename: 'Group', persistent_id: 10, name: 'Wall',
+    layer: StubLayer.new('A-Wall'), material: StubMaterial.new('Wood'),
+    bounds: bounds_in([0, 0, 0], [50, 50, 10]),
+    entities: [wall_child], attribute_dictionaries: dicts
+  )
+  face1 = StubEntity.new(typename: 'Face', persistent_id: 1, bounds: ZERO)
+  face2 = StubEntity.new(typename: 'Face', persistent_id: 2, bounds: ZERO)
+  door11 = StubEntity.new(typename: 'ComponentInstance', persistent_id: 11, name: 'Door',
+                          definition: door_def, bounds: ZERO)
+  door12 = StubEntity.new(typename: 'ComponentInstance', persistent_id: 12, name: 'Door',
+                          definition: door_def, bounds: ZERO)
+
+  model = StubModel.new(
+    entities: [face1, face2, group, door11, door12],
+    title: '厨房', path: 'C:\\Users\\José\\plan.skp',
+    layers: [StubLayer.new('A-Wall'), StubLayer.new('厨房')],
+    materials: [StubMaterial.new('Wood'), StubMaterial.new('Glass')],
+    pages: [Object.new],
+    selection: [face1],
+    bounds: bounds_in([0, 0, 0], [100, 100, 10])
+  )
+  model_overrides.each { |k, v| model.send("#{k}=", v) }
+  model
+end
+
+def handle(model, tool, args = {}, max_entities: 50_000, id: 'req-1')
+  adapter = model.nil? ? StubAdapter.new(nil) : StubAdapter.new(model)
+  handler = AtelierBridge::Handler.new(adapter: adapter, max_entities: max_entities)
+  handler.handle({ 'id' => id, 'tool' => tool, 'args' => args })
+end
+
+# --- Task 2: read tools ---
+
+check('unknown tool returns ok:false') do
+  res = handle(build_fixture, 'nope', {})
+  raise unless res['id'] == 'req-1' && res['ok'] == false && res['error'].include?('unknown tool')
+end
+
+check('no active model returns ok:false mentioning SketchUp') do
+  adapter = Object.new
+  def adapter.active_model; raise AtelierBridge::NoActiveModelError, 'No active SketchUp model is open'; end
+  def adapter.app_version; '24.0'; end
+  res = AtelierBridge::Handler.new(adapter: adapter).handle({ 'id' => 'x', 'tool' => 'model.summary', 'args' => {} })
+  raise unless res['ok'] == false && res['error'] =~ /SketchUp model/i
+end
+
+check('model.summary counts, bounds, utf-8 round trip') do
+  res = handle(build_fixture, 'model.summary')
+  raise "not ok: #{res.inspect}" unless res['ok']
+  r = res['result']
+  expected = { 'entities' => 8, 'faces' => 5, 'edges' => 0, 'groups' => 1, 'instances' => 2,
+               'tags' => 2, 'materials' => 2, 'pages' => 1, 'selection' => 1, 'truncated' => false }
+  expected.each { |k, v| raise "#{k}: #{r[k].inspect} != #{v}" unless r[k] == v }
+  raise 'bounds' unless r['bounds_mm'] == {
+    'min' => [0.0, 0.0, 0.0], 'max' => [2540.0, 2540.0, 254.0], 'size' => [2540.0, 2540.0, 254.0]
+  }
+  raise 'version' unless r['sketchup_version'] == '24.0.594'
+  round = JSON.parse(JSON.generate(r))
+  raise 'title utf8' unless round['title'] == '厨房'
+  raise 'path utf8' unless round['path'] == 'C:\\Users\\José\\plan.skp'
+end
+
+check('traversal guard truncates at max_entities') do
+  res = handle(build_fixture, 'model.summary', {}, max_entities: 3)
+  r = res['result']
+  visited = r['entities'] + 0
+  raise "truncated false" unless r['truncated'] == true
+  raise "entities #{r['entities']} > 3" if r['entities'] > 3
+  raise "faces #{r['faces']}" if r['faces'] + r['edges'] + r['groups'] + r['instances'] > r['entities']
+end
+
+check('entities.list depth 1 returns root rows') do
+  res = handle(build_fixture, 'entities.list', {})
+  raise res.inspect unless res['ok']
+  rows = res['result']['rows']
+  raise "ids #{rows.map { |x| x['id'] }.inspect}" unless rows.map { |x| x['id'] } == %w[1 2 10 11 12]
+  rows.each do |row|
+    raise "keys #{row.keys.inspect}" unless row.keys.sort == %w[bounds_mm id name shared tag type]
+    raise "shared #{row['shared']}" unless row['shared'] == false
+  end
+  g = rows.find { |x| x['id'] == '10' }
+  raise g.inspect unless g['type'] == 'Group' && g['name'] == 'Wall' && g['tag'] == 'A-Wall'
+  raise g['bounds_mm'].inspect unless g['bounds_mm'] == {
+    'min' => [0.0, 0.0, 0.0], 'max' => [1270.0, 1270.0, 254.0], 'size' => [1270.0, 1270.0, 254.0]
+  }
+end
+
+check('entities.list depth 2 descends with shared flags') do
+  res = handle(build_fixture, 'entities.list', { 'depth' => 2 })
+  rows = res['result']['rows']
+  ids = rows.map { |x| x['id'] }
+  raise ids.inspect unless ids == %w[1 2 10 10/103 11 11/201 12 12/201]
+  shared = rows.each_with_object({}) { |row, h| h[row['id']] = row['shared'] }
+  raise shared.inspect unless shared['10/103'] == false && shared['11/201'] == true && shared['12/201'] == true
+  raise rows.inspect unless rows.find { |x| x['id'] == '11/201' }['type'] == 'Face'
+end
+
+check('entities.list filters, slicing, cap and depth 0') do
+  res = handle(build_fixture, 'entities.list', { 'type' => 'Group' })
+  rows = res['result']['rows']
+  raise rows.inspect unless rows.length == 1 && rows[0]['id'] == '10'
+
+  res = handle(build_fixture, 'entities.list', { 'tag' => 'A-Wall' })
+  rows = res['result']['rows']
+  raise rows.inspect unless rows.map { |x| x['id'] } == ['10']
+
+  res = handle(build_fixture, 'entities.list', { 'limit' => 1, 'offset' => 1 })
+  rows = res['result']['rows']
+  raise rows.inspect unless rows.length == 1 && rows[0]['id'] == '2'
+
+  res = handle(build_fixture, 'entities.list', { 'limit' => 9999 })
+  rows = res['result']['rows']
+  raise rows.inspect unless rows.length <= 500 && rows.length == 5
+
+  res = handle(build_fixture, 'entities.list', { 'depth' => 0 })
+  raise unless res['result']['rows'].length == 8
+end
+
+check('entity.inspect group, shared child and unknown id') do
+  res = handle(build_fixture, 'entity.inspect', { 'id' => '10' })
+  raise res.inspect unless res['ok']
+  e = res['result']
+  raise e.inspect unless e['type'] == 'Group' && e['name'] == 'Wall' && e['tag'] == 'A-Wall'
+  raise e.inspect unless e['material'] == 'Wood' && e['shared'] == false
+  raise e['bounds_mm'].inspect unless e['bounds_mm']['max'] == [1270.0, 1270.0, 254.0]
+  raise e['children'].inspect unless e['children']['entities'] == 1 && e['children']['faces'] == 1
+  dicts = e['attribute_dictionaries']
+  raise "dict count #{dicts.length}" unless dicts.length == 10
+  dicts.each_value { |pairs| raise "value cap" unless pairs['note'].length == 1000 }
+
+  res = handle(build_fixture, 'entity.inspect', { 'id' => '11/201' })
+  raise res.inspect unless res['ok']
+  e = res['result']
+  raise e.inspect unless e['shared'] == true && e['definition_name'] == 'DoorDef' && e['type'] == 'Face'
+
+  res = handle(build_fixture, 'entity.inspect', { 'id' => '999' })
+  raise res.inspect unless res['ok'] == false && res['error'].include?('999')
+end
+
+check('entities.list handles non-ASCII tag and zero-size bounds') do
+  ent = StubEntity.new(typename: 'Face', persistent_id: 7, layer: StubLayer.new('厨房'),
+                       bounds: bounds_in([5, 5, 5], [5, 5, 5]))
+  model = StubModel.new(entities: [ent], title: '厨房', layers: [StubLayer.new('厨房')],
+                        bounds: bounds_in([0, 0, 0], [0, 0, 0]))
+  res = handle(model, 'entities.list', { 'tag' => '厨房' })
+  raise res.inspect unless res['ok']
+  rows = res['result']['rows']
+  raise rows.inspect unless rows.length == 1 && rows[0]['tag'] == '厨房'
+  parsed = JSON.parse(JSON.generate(res['result']))
+  raise unless parsed['rows'][0]['tag'] == '厨房'
+  raise unless parsed['rows'][0]['bounds_mm']['size'] == [0.0, 0.0, 0.0]
+end
+
+puts "\n#{$count - $failures.length}/#{$count} passed"
+exit($failures.empty? ? 0 : 1)
