@@ -65,32 +65,33 @@ module AtelierBridge
       limit = [[int_or(filters['limit'], 50), 0].max, 500].min
 
       rows = []
-      truncated = each_node(depth_limit) do |id, ent, _depth, shared, _def_name|
+      cutoff = offset + limit
+      truncated = each_node(depth_limit, stop_when: -> { rows.length >= cutoff }) do |id, ent, _depth, shared, _def_name, transform|
         next if type_filter && ent.typename != type_filter
         next if tag_filter && tag_of(ent) != tag_filter
-        rows << row_for(id, ent, shared)
+        rows << row_for(id, ent, shared, transform)
       end
-      { 'rows' => rows[offset, limit] || [], 'total' => rows.length, 'truncated' => truncated }
+      { 'rows' => rows[offset, limit] || [], 'truncated' => truncated }
     end
 
     def inspect_entity(id)
       found = nil
-      truncated = each_node(0) do |nid, ent, _depth, shared, def_name|
-        found = [ent, shared, def_name] if nid == id
+      truncated = each_node(0, stop_when: -> { !found.nil? }) do |nid, ent, _depth, shared, def_name, transform|
+        found = [ent, shared, def_name, transform] if nid == id
       end
       unless found
         msg = "entity not found: #{id.inspect}"
         msg += ' (traversal truncated at guard)' if truncated
         raise AgentError, msg
       end
-      ent, shared, def_name = found
+      ent, shared, def_name, transform = found
       {
         'id' => id,
         'type' => ent.typename,
         'name' => name_of(ent),
         'tag' => tag_of(ent),
         'material' => material_name(ent),
-        'bounds_mm' => bounds_mm(ent.respond_to?(:bounds) ? ent.bounds : nil),
+        'bounds_mm' => bounds_mm(ent.respond_to?(:bounds) ? ent.bounds : nil, transform),
         'shared' => shared,
         'definition_name' => own_definition_name(ent) || def_name,
         'children' => child_counts(ent),
@@ -105,11 +106,12 @@ module AtelierBridge
       state[:count]
     end
 
-    # Yields id path, entity, depth (1 = root), shared flag and enclosing definition name.
-    # Returns true when the traversal guard stopped the walk.
-    def each_node(depth_limit = 0, &block)
-      state = { visited: 0, truncated: false }
-      walk(@model.entities, nil, 1, false, nil, [], depth_limit, state, &block)
+    # Yields id path, entity, depth (1 = root), shared flag, enclosing definition
+    # name and accumulated parent-frame transform. Returns true when the traversal
+    # guard stopped the walk.
+    def each_node(depth_limit = 0, stop_when: nil, &block)
+      state = { visited: 0, truncated: false, stop_when: stop_when }
+      walk(@model.entities, nil, 1, false, nil, [], depth_limit, state, nil, &block)
       state[:truncated]
     end
 
@@ -129,31 +131,58 @@ module AtelierBridge
       end
     end
 
-    def walk(entities, prefix, depth, shared, def_name, active_defs, depth_limit, state, &block)
+    def walk(entities, prefix, depth, shared, def_name, active_defs, depth_limit, state, transform, &block)
       return unless entities
       entities.each do |ent|
+        stop_when = state[:stop_when]
+        return if stop_when && stop_when.call
         if state[:visited] >= @max_entities
           state[:truncated] = true
           return
         end
         state[:visited] += 1
         id = prefix ? "#{prefix}/#{ent.persistent_id}" : ent.persistent_id.to_s
-        block.call(id, ent, depth, shared, def_name)
+        block.call(id, ent, depth, shared, def_name, transform)
+        stop_when = state[:stop_when]
+        return if stop_when && stop_when.call
 
         type = ent.typename
         next unless type == 'Group' || type == 'ComponentInstance'
         next if depth_limit > 0 && depth >= depth_limit
+        child_transform = compose_transform(transform, transformation_of(ent))
 
         if type == 'ComponentInstance'
           definition = ent.respond_to?(:definition) ? ent.definition : nil
           next unless definition
           next if active_defs.include?(definition)
           walk(definition.entities, id, depth + 1, true, definition.name,
-               active_defs + [definition], depth_limit, state, &block)
+               active_defs + [definition], depth_limit, state, child_transform, &block)
         else
-          walk(ent.entities, id, depth + 1, shared, def_name, active_defs, depth_limit, state, &block)
+          walk(ent.entities, id, depth + 1, shared, def_name, active_defs, depth_limit, state, child_transform, &block)
         end
         return if state[:truncated]
+      end
+    end
+
+    def transformation_of(ent)
+      ent.respond_to?(:transformation) ? ent.transformation : nil
+    end
+
+    def compose_transform(parent, local)
+      return parent if local.nil?
+      return local if parent.nil?
+      parent * local
+    end
+
+    def transform_point(transform, x, y, z)
+      return [x, y, z] if transform.nil?
+      if defined?(Geom::Point3d)
+        p = Geom::Point3d.new(x, y, z).transform(transform)
+        [p.x, p.y, p.z]
+      elsif transform.respond_to?(:apply_point)
+        transform.apply_point(x, y, z)
+      else
+        [x, y, z]
       end
     end
 
@@ -164,13 +193,13 @@ module AtelierBridge
       raise AgentError, "expected integer, got #{value.inspect}"
     end
 
-    def row_for(id, ent, shared)
+    def row_for(id, ent, shared, transform = nil)
       {
         'id' => id,
         'type' => ent.typename,
         'name' => name_of(ent),
         'tag' => tag_of(ent),
-        'bounds_mm' => bounds_mm(ent.respond_to?(:bounds) ? ent.bounds : nil),
+        'bounds_mm' => bounds_mm(ent.respond_to?(:bounds) ? ent.bounds : nil, transform),
         'shared' => shared
       }
     end
@@ -228,12 +257,30 @@ module AtelierBridge
       out
     end
 
-    def bounds_mm(bounds)
+    def bounds_mm(bounds, transform = nil)
       unless bounds
         return { 'min' => [0.0, 0.0, 0.0], 'max' => [0.0, 0.0, 0.0], 'size' => [0.0, 0.0, 0.0] }
       end
-      mn = [bounds.min.x, bounds.min.y, bounds.min.z].map { |v| (v * 25.4).round(1) }
-      mx = [bounds.max.x, bounds.max.y, bounds.max.z].map { |v| (v * 25.4).round(1) }
+      if transform
+        xs = []
+        ys = []
+        zs = []
+        [bounds.min.x, bounds.max.x].each do |x|
+          [bounds.min.y, bounds.max.y].each do |y|
+            [bounds.min.z, bounds.max.z].each do |z|
+              px, py, pz = transform_point(transform, x, y, z)
+              xs << px
+              ys << py
+              zs << pz
+            end
+          end
+        end
+        mn = [xs.min, ys.min, zs.min].map { |v| (v * 25.4).round(1) }
+        mx = [xs.max, ys.max, zs.max].map { |v| (v * 25.4).round(1) }
+      else
+        mn = [bounds.min.x, bounds.min.y, bounds.min.z].map { |v| (v * 25.4).round(1) }
+        mx = [bounds.max.x, bounds.max.y, bounds.max.z].map { |v| (v * 25.4).round(1) }
+      end
       size = mx.zip(mn).map { |a, b| (a - b).round(1) }
       { 'min' => mn, 'max' => mx, 'size' => size }
     end
@@ -362,8 +409,13 @@ module AtelierBridge
     FileUtils.mkdir_p(File.dirname(path))
     tmp = "#{path}.#{Process.pid}.#{rand(16**6).to_s(16).rjust(6, '0')}.tmp"
     File.open(tmp, 'wb') { |f| f.write(text) }
-    File.unlink(path) if File.exist?(path)
-    File.rename(tmp, path)
+    begin
+      File.rename(tmp, path)
+    rescue SystemCallError
+      # Windows rename cannot replace an existing file.
+      File.unlink(path) if File.exist?(path)
+      File.rename(tmp, path)
+    end
   end
 
   def read_json(path)
@@ -398,11 +450,15 @@ module AtelierBridge
       status = AtelierBridge.read_json(status_path)
       owned = lock.is_a?(Hash) && lock['pid'] == @pid
       now = @now.call
-      fresh = status.is_a?(Hash) && status['updatedAt'].is_a?(Numeric) &&
-              now - status['updatedAt'] <= @stale_ms
-      return :passive unless owned || !fresh
+      stale = status.is_a?(Hash) && status['updatedAt'].is_a?(Numeric) &&
+              now - status['updatedAt'] > @stale_ms
+      invalid = !status.is_a?(Hash) || !status['updatedAt'].is_a?(Numeric)
+      other_owner_lock = lock.is_a?(Hash) && lock['pid'] != @pid
+      # A missing/unparseable status while another owner holds the lock is most
+      # likely a heartbeat rename window; stay passive and re-check next tick.
+      return :passive unless owned || stale || (invalid && !other_owner_lock)
 
-      AtelierBridge.atomic_write(lock_path, JSON.generate({ 'pid' => @pid, 'startedAt' => now }))
+      AtelierBridge.atomic_write(lock_path, JSON.generate({ 'pid' => @pid, 'startedAt' => now })) unless owned
       model = begin
         @adapter.active_model
       rescue StandardError

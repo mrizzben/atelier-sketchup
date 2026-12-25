@@ -176,6 +176,32 @@ test("checkVersion compares majors and warns on same-major differences", () => {
   assert.deepEqual(checkVersion("1.0.0", "1.0.0"), { ok: true, warn: null });
 });
 
+test("extension VERSION matches CLI VERSION and package version", () => {
+  const { VERSION } = require("../bin/atelier-skp.js");
+  const ext = fs.readFileSync(
+    path.join(__dirname, "..", "extension", "atelier_bridge.rb"),
+    "utf8"
+  );
+  const m = /VERSION\s*=\s*'([^']+)'/.exec(ext);
+  assert.ok(m, "extension VERSION not found");
+  assert.equal(m[1], VERSION);
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
+  assert.equal(pkg.version, VERSION);
+});
+
+test("npm test script avoids shell globs for Windows Node 20", () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
+  assert.ok(pkg.scripts.test.includes("test/bridge.test.js"));
+  assert.ok(!pkg.scripts.test.includes("*.test.js"));
+});
+
+test("pluginDirCandidates covers future SketchUp years", () => {
+  const { pluginDirCandidates } = require("../bin/atelier-skp.js");
+  const future = `SketchUp ${new Date().getFullYear() + 1}`;
+  const mac = pluginDirCandidates({ platform: "darwin", home: "/Users/ana" });
+  assert.ok(mac.some((p) => p.includes(future)), mac.slice(0, 3).join("\n"));
+});
+
 test("pluginDirCandidates uses platform-specific newest-first paths", () => {
   const { pluginDirCandidates } = require("../bin/atelier-skp.js");
   const mac = pluginDirCandidates({ platform: "darwin", home: "/Users/ana" });
@@ -258,13 +284,14 @@ test("call timeout removes pending request and warns", async () => {
       "model.summary",
       "{}",
       "--timeout",
-      "200",
+      "0.2",
       "--home",
       home,
     ]);
     const elapsed = Date.now() - start;
     assert.equal(r.status, 1);
     assert.ok(elapsed < 1000, `took ${elapsed}ms`);
+    assert.match(r.stderr, /timed out after 200ms/);
     assert.match(r.stderr, /may still have run/);
     assert.match(r.stderr, /model\.summary/);
     const inbox = path.join(home, "inbox");

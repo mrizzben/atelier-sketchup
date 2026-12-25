@@ -17,7 +17,7 @@ const TOOLS = [
 ];
 
 const STALE_MS = 3000;
-const SU_VERSIONS = ["2026", "2025", "2024", "2023", "2022", "2021"];
+const MIN_SU_VERSION = 2021;
 const INSTALL_HINT =
   "SketchUp bridge is not running. Install the extension with " +
   "`node <skill-root>/bin/atelier-skp.js install` and restart SketchUp.";
@@ -30,9 +30,13 @@ function writeAtomic(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
   fs.writeFileSync(tmp, text, "utf8");
-  // Windows rename fails if the destination exists; unlink first.
-  if (fs.existsSync(file)) fs.unlinkSync(file);
-  fs.renameSync(tmp, file);
+  // POSIX rename replaces atomically; Windows rename fails if the destination exists.
+  try {
+    fs.renameSync(tmp, file);
+  } catch {
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+    fs.renameSync(tmp, file);
+  }
 }
 
 function makeId(nowMs = Date.now(), rand = crypto.randomBytes(3)) {
@@ -46,10 +50,19 @@ function makeId(nowMs = Date.now(), rand = crypto.randomBytes(3)) {
 
 function readStatus(home, nowMs = Date.now()) {
   let status = null;
-  try {
-    status = JSON.parse(fs.readFileSync(path.join(home, "status.json"), "utf8"));
-  } catch {
-    status = null;
+  // A heartbeat rewrite can briefly hide status.json (unlink+rename on Windows);
+  // retry a few times before declaring the bridge dead.
+  for (let attempt = 0; attempt < 3 && !status; attempt++) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(home, "status.json"), "utf8"));
+      if (parsed && typeof parsed === "object") status = parsed;
+    } catch {}
+    if (!status && attempt < 2) {
+      const buf = new Int32Array(new SharedArrayBuffer(4));
+      try {
+        Atomics.wait(buf, 0, 0, 10);
+      } catch {}
+    }
   }
   if (!status || typeof status.updatedAt !== "number") {
     return { alive: false, ageMs: null, status };
@@ -77,9 +90,17 @@ function checkVersion(extVersion, cliVersion = VERSION) {
   return { ok: true, warn: null };
 }
 
+function sketchupYears() {
+  const latest = Math.max(2026, new Date().getFullYear() + 1);
+  const years = [];
+  for (let y = latest; y >= MIN_SU_VERSION; y--) years.push(String(y));
+  return years;
+}
+
 function pluginDirCandidates({ platform, home, appdata } = {}) {
+  const versions = sketchupYears();
   if (platform === "darwin") {
-    return SU_VERSIONS.map((v) =>
+    return versions.map((v) =>
       path.posix.join(
         home,
         "Library/Application Support",
@@ -90,7 +111,7 @@ function pluginDirCandidates({ platform, home, appdata } = {}) {
     );
   }
   if (platform === "win32") {
-    return SU_VERSIONS.map((v) =>
+    return versions.map((v) =>
       path.win32.join(appdata, "SketchUp", `SketchUp ${v}`, "SketchUp", "Plugins")
     );
   }
@@ -235,9 +256,11 @@ async function main(argv) {
       process.stderr.write(`invalid JSON args: ${e.message}\n`);
       return 1;
     }
-    const timeoutMs = flags.timeout !== undefined ? Number(flags.timeout) : 30000;
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-      process.stderr.write("invalid --timeout value\n");
+    // --timeout is in seconds, matching the docs; internal protocol uses ms.
+    const timeoutSec = flags.timeout !== undefined ? Number(flags.timeout) : 30;
+    const timeoutMs = Math.round(timeoutSec * 1000);
+    if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) {
+      process.stderr.write("invalid --timeout value (seconds)\n");
       return 1;
     }
     try {

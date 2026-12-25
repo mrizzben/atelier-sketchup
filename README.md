@@ -42,6 +42,9 @@ node <skill-root>/bin/atelier-skp.js call view.screenshot '{"path":"/tmp/shot.pn
 node <skill-root>/bin/atelier-skp.js call model.save '{"path":"/path/to/model.skp"}'
 ```
 
+Pass absolute paths for `view.screenshot` and `model.save`; relative paths
+resolve inside SketchUp's working directory, not your shell.
+
 `status` reports the heartbeat, PID, model title and path, and exits 1 when the
 extension is not running. `call` prints the response JSON and exits 1 on
 `ok:false` or timeout; `--timeout <seconds>` overrides the default 30 s. A

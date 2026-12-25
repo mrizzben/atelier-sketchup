@@ -129,5 +129,10 @@ Adapt these to the user's model; do not assume empty models or default tags.
   edited.
 - **Timeout is ambiguous**: the script may still commit. Re-read
   `model.summary` before retrying.
+- **Use absolute paths** for `view.screenshot` and `model.save` (`path`).
+  Relative paths resolve inside SketchUp's working directory (often `/` on
+  macOS or the install directory on Windows), not your shell's cwd.
+- **Nested bounds are reported in model space** (accumulated group/instance
+  transforms); `model.summary` bounds are model bounds in mm.
 - The extension must be running in an open SketchUp window; the bridge does
   not start SketchUp.

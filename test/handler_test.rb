@@ -39,12 +39,23 @@ class StubDefinition
   def initialize(name, entities); @name = name; @entities = entities; end
 end
 
+class StubTranslation
+  attr_reader :dx, :dy, :dz
+  def initialize(dx, dy, dz); @dx = dx; @dy = dy; @dz = dz; end
+  def *(other)
+    raise 'unsupported transform' unless other.is_a?(StubTranslation)
+    StubTranslation.new(@dx + other.dx, @dy + other.dy, @dz + other.dz)
+  end
+  def apply_point(x, y, z); [x + @dx, y + @dy, z + @dz]; end
+end
+
 class StubEntity
   attr_accessor :typename, :persistent_id, :bounds, :layer, :material, :name,
-                :definition, :entities, :attribute_dictionaries
+                :definition, :entities, :attribute_dictionaries, :transformation
 
   def initialize(typename:, persistent_id: 0, bounds: nil, layer: nil, material: nil,
-                 name: nil, definition: nil, entities: nil, attribute_dictionaries: nil)
+                 name: nil, definition: nil, entities: nil, attribute_dictionaries: nil,
+                 transformation: nil)
     @typename = typename
     @persistent_id = persistent_id
     @bounds = bounds
@@ -54,6 +65,7 @@ class StubEntity
     @definition = definition
     @entities = entities
     @attribute_dictionaries = attribute_dictionaries
+    @transformation = transformation
   end
 end
 
@@ -571,6 +583,91 @@ check('poller heartbeat tolerates no active model') do
   raise unless poller.tick! == :active
   status = JSON.parse(File.read(File.join(home, 'status.json')))
   raise status.inspect unless status['modelTitle'].nil? && status['modelPath'].nil?
+end
+
+# --- Final review fixes: bounds frames, early stop, missing status, path encoding ---
+
+check('entities.list and inspect report world bounds through group transforms') do
+  child = StubEntity.new(typename: 'Face', persistent_id: 103, bounds: ZERO)
+  group = StubEntity.new(typename: 'Group', persistent_id: 10,
+                         bounds: bounds_in([0, 0, 0], [1, 1, 1]),
+                         entities: [child], transformation: StubTranslation.new(10, 0, 0))
+  model = StubModel.new(entities: [group], bounds: bounds_in([0, 0, 0], [20, 20, 20]))
+  res = handle(model, 'entities.list', { 'depth' => 2 })
+  raise res.inspect unless res['ok']
+  rows = res['result']['rows']
+  g = rows.find { |x| x['id'] == '10' }
+  c = rows.find { |x| x['id'] == '10/103' }
+  raise g.inspect unless g['bounds_mm']['min'] == [0.0, 0.0, 0.0]
+  raise c.inspect unless c['bounds_mm']['min'] == [254.0, 0.0, 0.0] &&
+                         c['bounds_mm']['max'] == [254.0, 0.0, 0.0]
+  res = handle(model, 'entity.inspect', { 'id' => '10/103' })
+  raise res['result'].inspect unless res['ok'] && res['result']['bounds_mm']['min'] == [254.0, 0.0, 0.0]
+end
+
+check('entities.list stops once limit is filled and caps at 500') do
+  ents = (1..1000).map { |i| StubEntity.new(typename: 'Face', persistent_id: i, bounds: ZERO) }
+  model = StubModel.new(entities: ents)
+  adapter = StubAdapter.new(model)
+  handler = AtelierBridge::Handler.new(adapter: adapter, max_entities: 100)
+  res = handler.handle({ 'id' => 'x', 'tool' => 'entities.list', 'args' => { 'limit' => 5 } })
+  raise res.inspect unless res['ok']
+  raise res['result'].inspect unless res['result']['rows'].length == 5
+  raise res['result'].inspect unless res['result']['truncated'] == false
+
+  res = handle(model, 'entities.list', { 'limit' => 9999 })
+  raise res['result'].inspect unless res['result']['rows'].length == 500
+end
+
+check('model.save untitled passes Windows non-ASCII path raw to SketchUp') do
+  model = build_fixture(path: nil)
+  win = 'C:\Users\José\Día 1\plan.skp'
+  res = handle(model, 'model.save', { 'path' => win })
+  raise res.inspect unless res['ok'] && model.save_calls == [win]
+end
+
+check('poller keeps UTF-8 and backslash JSON path intact to model.save') do
+  home = Dir.mktmpdir
+  model = build_fixture(path: nil)
+  adapter = StubAdapter.new(model)
+  poller = AtelierBridge::Poller.new(home: home, adapter: adapter)
+  FileUtils.mkdir_p(File.join(home, 'inbox'))
+  raw = '{"id":"winpath","tool":"model.save","args":{"path":"C:\\\\Users\\\\José\\\\Día 1\\\\plan.skp"},"expiresAt":' + (now_ms + 60_000).to_s + '}'
+  File.open(File.join(home, 'inbox', 'winpath.json'), 'w:UTF-8') { |f| f.write(raw) }
+  poller.tick!
+  res = outbox_json(home, 'winpath')
+  raise res.inspect unless res['ok'] == true && res['result']['saved'] == true
+  raise model.save_calls.inspect unless model.save_calls == ['C:\Users\José\Día 1\plan.skp']
+end
+
+check('poller does not steal lock from a live owner during a missing status file') do
+  home = Dir.mktmpdir
+  FileUtils.mkdir_p(File.join(home, 'inbox'))
+  AtelierBridge.atomic_write(File.join(home, 'bridge.lock'),
+                             JSON.generate({ 'pid' => 777, 'startedAt' => now_ms }))
+  write_req(home, 'queued')
+  second = AtelierBridge::Poller.new(home: home, adapter: StubAdapter.new(build_fixture), pid: 888)
+  raise unless second.tick! == :passive
+  raise unless Dir.glob(File.join(home, 'outbox', '*.json')).empty?
+  raise unless File.exist?(File.join(home, 'inbox', 'queued.json'))
+
+  # No lock and no status at all (fresh start) still acquires.
+  fresh = Dir.mktmpdir
+  p3 = AtelierBridge::Poller.new(home: fresh, adapter: StubAdapter.new(build_fixture), pid: 888)
+  raise unless p3.tick! == :active
+end
+
+check('poller preserves lock startedAt while it owns the lock') do
+  home = Dir.mktmpdir
+  t = now_ms
+  poller = AtelierBridge::Poller.new(home: home, adapter: StubAdapter.new(build_fixture),
+                                     pid: 999, now: -> { t })
+  poller.tick!
+  lock1 = AtelierBridge.read_json(File.join(home, 'bridge.lock'))
+  t += 500
+  poller.tick!
+  lock2 = AtelierBridge.read_json(File.join(home, 'bridge.lock'))
+  raise lock1.inspect unless lock2['startedAt'] == lock1['startedAt']
 end
 
 puts "\n#{$count - $failures.length}/#{$count} passed"
