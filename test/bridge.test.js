@@ -305,3 +305,98 @@ test("installExtension writes to detected Windows appdata plugin dir", () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// --- Task 6: SKILL.md, README and end-to-end ---
+
+test("SKILL.md frontmatter and tool list match TOOLS", () => {
+  const { TOOLS } = require("../bin/atelier-skp.js");
+  const skillPath = path.join(__dirname, "..", "SKILL.md");
+  assert.ok(fs.existsSync(skillPath), "SKILL.md missing");
+  const skill = fs.readFileSync(skillPath, "utf8");
+  const fm = /^---\n([\s\S]*?)\n---\n/.exec(skill);
+  assert.ok(fm, "frontmatter missing");
+  assert.match(fm[1], /^name: atelier-sketchup$/m);
+  assert.match(fm[1], /^description: .+/m);
+  const found = [
+    ...new Set(
+      skill.match(
+        /model\.summary|entities\.list|entity\.inspect|script\.run|view\.screenshot|model\.save/g
+      )
+    ),
+  ];
+  assert.deepEqual(found, TOOLS);
+  assert.ok(skill.includes("bin/atelier-skp.js"));
+  assert.ok(!/atelier-skp (status|call|tools|install)/.test(skill));
+});
+
+test("README.md documents both platforms and manual acceptance checklist", () => {
+  const readmePath = path.join(__dirname, "..", "README.md");
+  assert.ok(fs.existsSync(readmePath), "README.md missing");
+  const readme = fs.readFileSync(readmePath, "utf8");
+  for (const needle of ["Library/Application Support", "APPDATA", "Ctrl+Z", "view.screenshot"]) {
+    assert.ok(readme.includes(needle), `README missing ${needle}`);
+  }
+  assert.match(readme, /\[ \]/);
+  assert.match(readme, /3000/);
+  assert.match(readme, /2700/);
+});
+
+test("end-to-end CLI flow against fake extension", async () => {
+  const home = makeHome();
+  const t0 = Date.now();
+  const seen = [];
+  const fake = startFakeExtension(home, (req) => {
+    seen.push({ req, fileExists: fs.existsSync(path.join(home, "inbox", `${req.id}.json`)) });
+    if (req.tool === "model.summary") {
+      return { id: req.id, ok: true, result: { entities: 5 } };
+    }
+    if (req.tool === "script.run") {
+      return { id: req.id, ok: true, result: { value: "ok", entitiesDelta: 1 } };
+    }
+    if (req.tool === "view.screenshot") {
+      return { id: req.id, ok: true, result: { path: req.args.path, bytes: 123 } };
+    }
+    return { id: req.id, ok: false, error: "unexpected" };
+  });
+  try {
+    let r = await runCliAsync(["status", "--home", home]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).alive, true);
+
+    r = await runCliAsync(["call", "model.summary", "{}", "--home", home]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout).result, { entities: 5 });
+
+    r = await runCliAsync([
+      "call",
+      "script.run",
+      JSON.stringify({ ruby: "1", label: "e2e" }),
+      "--home",
+      home,
+    ]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout).result, { value: "ok", entitiesDelta: 1 });
+
+    r = await runCliAsync([
+      "call",
+      "view.screenshot",
+      JSON.stringify({ path: "/tmp/shot.png" }),
+      "--home",
+      home,
+    ]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).result.bytes, 123);
+
+    assert.equal(seen.length, 3);
+    for (const { req, fileExists } of seen) {
+      assert.ok(req.expiresAt > t0, `expiresAt ${req.expiresAt} <= ${t0}`);
+      assert.equal(fileExists, true);
+    }
+    for (const sub of ["inbox", "outbox"]) {
+      const files = fs.readdirSync(path.join(home, sub)).filter((f) => f.endsWith(".json"));
+      assert.deepEqual(files, [], `${sub} not empty`);
+    }
+  } finally {
+    fake.stop();
+  }
+});
