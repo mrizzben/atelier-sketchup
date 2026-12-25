@@ -354,4 +354,176 @@ module AtelierBridge
       raise AgentError, "invalid #{name}: #{value.inspect}"
     end
   end
+
+  module_function
+
+  # Write tmp next to target, unlink target if present (Windows rename), rename.
+  def atomic_write(path, text)
+    FileUtils.mkdir_p(File.dirname(path))
+    tmp = "#{path}.#{Process.pid}.#{rand(16**6).to_s(16).rjust(6, '0')}.tmp"
+    File.open(tmp, 'wb') { |f| f.write(text) }
+    File.unlink(path) if File.exist?(path)
+    File.rename(tmp, path)
+  end
+
+  def read_json(path)
+    return nil unless File.exist?(path)
+    JSON.parse(File.read(path, encoding: 'UTF-8'))
+  rescue StandardError
+    nil
+  end
+
+  # Owns the inbox while its heartbeat is fresh; a second SketchUp instance stays passive.
+  class Poller
+    def initialize(home:, adapter:, handler: nil, pid: Process.pid,
+                   now: -> { (Time.now.to_f * 1000).to_i }, poll_limit: 20, stale_ms: 3000)
+      @home = home
+      @adapter = adapter
+      @handler = handler || Handler.new(adapter: adapter)
+      @pid = pid
+      @now = now
+      @poll_limit = poll_limit
+      @stale_ms = stale_ms
+    end
+
+    def tick!
+      inbox = File.join(@home, 'inbox')
+      outbox = File.join(@home, 'outbox')
+      FileUtils.mkdir_p(inbox)
+      FileUtils.mkdir_p(outbox)
+      lock_path = File.join(@home, 'bridge.lock')
+      status_path = File.join(@home, 'status.json')
+
+      lock = AtelierBridge.read_json(lock_path)
+      status = AtelierBridge.read_json(status_path)
+      owned = lock.is_a?(Hash) && lock['pid'] == @pid
+      now = @now.call
+      fresh = status.is_a?(Hash) && status['updatedAt'].is_a?(Numeric) &&
+              now - status['updatedAt'] <= @stale_ms
+      return :passive unless owned || !fresh
+
+      AtelierBridge.atomic_write(lock_path, JSON.generate({ 'pid' => @pid, 'startedAt' => now }))
+      model = begin
+        @adapter.active_model
+      rescue StandardError
+        nil
+      end
+      heartbeat = {
+        'version' => VERSION,
+        'pid' => @pid,
+        'modelTitle' => model ? model.title : nil,
+        'modelPath' => model ? model.path : nil,
+        'updatedAt' => now
+      }
+      AtelierBridge.atomic_write(status_path, JSON.generate(heartbeat))
+
+      Dir.glob(File.join(inbox, '*.json')).sort.first(@poll_limit).each do |file|
+        process_file(file, outbox)
+      end
+      :active
+    end
+
+    private
+
+    def process_file(file, outbox)
+      base = File.basename(file, '.json')
+      req = begin
+        JSON.parse(File.read(file, encoding: 'UTF-8'))
+      rescue StandardError => e
+        respond(outbox, base, 'id' => base, 'ok' => false, 'error' => "malformed request JSON: #{e.message}")
+        delete_file(file)
+        return
+      end
+
+      unless req.is_a?(Hash)
+        respond(outbox, base, 'id' => base, 'ok' => false, 'error' => 'request must be a JSON object')
+        delete_file(file)
+        return
+      end
+
+      id = req['id'].is_a?(String) && !req['id'].empty? ? req['id'] : base
+      expires = req['expiresAt']
+      if expires.is_a?(Numeric) && expires < @now.call
+        respond(outbox, id, 'id' => id, 'ok' => false, 'error' => 'request expired before execution')
+        delete_file(file)
+        return
+      end
+
+      res = begin
+        @handler.handle(req)
+      rescue StandardError => e
+        { 'id' => id, 'ok' => false, 'error' => "#{e.class}: #{e.message}" }
+      end
+      respond(outbox, id, res)
+    rescue StandardError => e
+      begin
+        respond(outbox, base, 'id' => base, 'ok' => false, 'error' => "poller error: #{e.class}: #{e.message}")
+      rescue StandardError
+        nil
+      end
+    ensure
+      delete_file(file)
+    end
+
+    def respond(outbox, id, envelope)
+      safe = id.to_s.gsub(/[^A-Za-z0-9._-]/, '_')
+      AtelierBridge.atomic_write(File.join(outbox, "#{safe}.json"), JSON.generate(envelope))
+    end
+
+    def delete_file(file)
+      File.unlink(file) if File.exist?(file)
+    rescue StandardError
+      nil
+    end
+  end
+
+  class SketchupAdapter
+    def active_model
+      model = Sketchup.active_model
+      raise NoActiveModelError, 'No active SketchUp model is open' unless model
+      model
+    end
+
+    def app_version
+      Sketchup.version
+    end
+  end
+
+  def start!(home: nil)
+    @state_home = home || File.join(ENV['USERPROFILE'] || ENV['HOME'] || Dir.home, '.atelier-sketchup')
+    @adapter = SketchupAdapter.new
+    start_timer!
+    register_menu!
+  end
+
+  def restart!
+    @adapter = SketchupAdapter.new
+    start_timer!
+  end
+
+  def start_timer!
+    UI.stop_timer(@timer_id) if @timer_id && UI.respond_to?(:stop_timer)
+    @poller = Poller.new(home: @state_home, adapter: @adapter)
+    @timer_id = UI.start_timer(0.15, true) do
+      begin
+        @poller.tick!
+      rescue StandardError => e
+        warn "AtelierBridge: #{e.class}: #{e.message}"
+      end
+    end
+  end
+
+  def register_menu!
+    return unless defined?(UI) && UI.respond_to?(:menu)
+    sub = UI.menu('Extensions').add_submenu('Atelier Bridge')
+    sub.add_item('Restart') do
+      begin
+        restart!
+      rescue StandardError => e
+        warn "AtelierBridge: #{e.class}: #{e.message}"
+      end
+    end
+  end
 end
+
+AtelierBridge.start! if defined?(Sketchup)

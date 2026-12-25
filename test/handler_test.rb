@@ -405,5 +405,173 @@ check('view.screenshot defaults, explicit size, backslash path, errors') do
   raise res.inspect unless res['ok'] == false
 end
 
+# --- Task 4: poller ---
+
+class RecordingHandler
+  attr_reader :seen
+  def initialize(&blk)
+    @seen = []
+    @blk = blk
+  end
+
+  def handle(req)
+    @seen << req['id']
+    @blk ? @blk.call(req) : { 'id' => req['id'], 'ok' => true, 'result' => { 'ok' => 1 } }
+  end
+end
+
+MISSING = Object.new
+
+def write_req(home, id, tool = 'model.summary', args = {}, expires_at = MISSING)
+  exp = expires_at.equal?(MISSING) ? ((Time.now.to_f * 1000).to_i + 60_000) : expires_at
+  req = { 'id' => id, 'tool' => tool, 'args' => args, 'expiresAt' => exp }
+  path = File.join(home, 'inbox', "#{id}.json")
+  FileUtils.mkdir_p(File.dirname(path))
+  File.write(path, JSON.generate(req))
+  path
+end
+
+def outbox_json(home, id)
+  JSON.parse(File.read(File.join(home, 'outbox', "#{id}.json")))
+end
+
+def now_ms
+  (Time.now.to_f * 1000).to_i
+end
+
+check('poller tick creates status, lock and dirs') do
+  home = Dir.mktmpdir
+  poller = AtelierBridge::Poller.new(home: home, adapter: StubAdapter.new(build_fixture), pid: 555)
+  raise unless poller.tick! == :active
+  status = JSON.parse(File.read(File.join(home, 'status.json')))
+  raise status.inspect unless status['version'] == '1.0.0' && status['pid'] == 555
+  raise status.inspect unless status['modelTitle'] == '厨房' && status['modelPath'] == 'C:\\Users\\José\\plan.skp'
+  raise status.inspect unless status['updatedAt'].is_a?(Integer)
+  lock = JSON.parse(File.read(File.join(home, 'bridge.lock')))
+  raise lock.inspect unless lock['pid'] == 555 && lock['startedAt'].is_a?(Integer)
+  raise unless File.directory?(File.join(home, 'inbox')) && File.directory?(File.join(home, 'outbox'))
+end
+
+check('second poller is passive until owner heartbeat is stale') do
+  home = Dir.mktmpdir
+  owner = AtelierBridge::Poller.new(home: home, adapter: StubAdapter.new(build_fixture), pid: 111)
+  owner.tick!
+  write_req(home, 'waiting')
+  second = AtelierBridge::Poller.new(home: home, adapter: StubAdapter.new(build_fixture), pid: 222)
+  raise unless second.tick! == :passive
+  lock = JSON.parse(File.read(File.join(home, 'bridge.lock')))
+  status = JSON.parse(File.read(File.join(home, 'status.json')))
+  raise lock.inspect unless lock['pid'] == 111
+  raise status.inspect unless status['pid'] == 111
+  raise unless Dir.glob(File.join(home, 'outbox', '*.json')).empty?
+  raise unless File.exist?(File.join(home, 'inbox', 'waiting.json'))
+
+  # make the owner's status stale
+  status['updatedAt'] = now_ms - 4000
+  File.write(File.join(home, 'status.json'), JSON.generate(status))
+  raise unless second.tick! == :active
+  lock = JSON.parse(File.read(File.join(home, 'bridge.lock')))
+  status = JSON.parse(File.read(File.join(home, 'status.json')))
+  raise lock.inspect unless lock['pid'] == 222
+  raise status.inspect unless status['pid'] == 222
+  raise unless File.exist?(File.join(home, 'outbox', 'waiting.json'))
+end
+
+check('poller processes valid request, deletes it, orders by id, and caps batch at poll_limit') do
+  home = Dir.mktmpdir
+  poller = AtelierBridge::Poller.new(home: home, adapter: StubAdapter.new(build_fixture))
+  write_req(home, '20260101-000001-aaaaaa', 'model.summary')
+  poller.tick!
+  res = outbox_json(home, '20260101-000001-aaaaaa')
+  raise res.inspect unless res['id'] == '20260101-000001-aaaaaa' && res['ok'] == true && res['result']['entities'] == 8
+  raise unless Dir.glob(File.join(home, 'inbox', '*.json')).empty?
+
+  # sorted filename order
+  home2 = Dir.mktmpdir
+  recorder = RecordingHandler.new
+  poller2 = AtelierBridge::Poller.new(home: home2, adapter: StubAdapter.new(build_fixture), handler: recorder)
+  ids = %w[20260101-000003-cccccc 20260101-000001-aaaaaa 20260101-000002-bbbbbb]
+  ids.each { |id| write_req(home2, id) }
+  poller2.tick!
+  raise recorder.seen.inspect unless recorder.seen == ids.sort
+
+  # 21 requests -> 20 processed, 1 left
+  home3 = Dir.mktmpdir
+  recorder3 = RecordingHandler.new
+  poller3 = AtelierBridge::Poller.new(home: home3, adapter: StubAdapter.new(build_fixture), handler: recorder3, poll_limit: 20)
+  21.times { |i| write_req(home3, format('20260101-0000%02d-aaaaaa', i)) }
+  poller3.tick!
+  raise recorder3.seen.length.inspect unless recorder3.seen.length == 20
+  raise unless Dir.glob(File.join(home3, 'outbox', '*.json')).length == 20
+  raise unless Dir.glob(File.join(home3, 'inbox', '*.json')).length == 1
+end
+
+check('expired request never reaches handler') do
+  home = Dir.mktmpdir
+  recorder = RecordingHandler.new
+  poller = AtelierBridge::Poller.new(home: home, adapter: StubAdapter.new(build_fixture), handler: recorder)
+  write_req(home, 'old', 'script.run', { 'ruby' => '1' }, now_ms - 1000)
+  poller.tick!
+  res = outbox_json(home, 'old')
+  raise res.inspect unless res['ok'] == false && res['error'] == 'request expired before execution'
+  raise unless recorder.seen.empty?
+  raise unless Dir.glob(File.join(home, 'inbox', '*.json')).empty?
+end
+
+check('malformed JSON gets error envelope and tick continues') do
+  home = Dir.mktmpdir
+  poller = AtelierBridge::Poller.new(home: home, adapter: StubAdapter.new(build_fixture))
+  FileUtils.mkdir_p(File.join(home, 'inbox'))
+  File.write(File.join(home, 'inbox', 'bad.json'), '{not json')
+  write_req(home, 'good')
+  poller.tick!
+  bad = outbox_json(home, 'bad')
+  raise bad.inspect unless bad['id'] == 'bad' && bad['ok'] == false && !bad['error'].to_s.empty?
+  good = outbox_json(home, 'good')
+  raise good.inspect unless good['ok'] == true
+  raise unless Dir.glob(File.join(home, 'inbox', '*.json')).empty?
+end
+
+check('handler exception on one request does not stop the loop') do
+  home = Dir.mktmpdir
+  recorder = RecordingHandler.new do |req|
+    raise 'kaboom' if req['id'] == 'boom'
+    { 'id' => req['id'], 'ok' => true, 'result' => { 'ok' => 1 } }
+  end
+  poller = AtelierBridge::Poller.new(home: home, adapter: StubAdapter.new(build_fixture), handler: recorder)
+  write_req(home, 'boom')
+  write_req(home, 'fine')
+  poller.tick!
+  boom = outbox_json(home, 'boom')
+  raise boom.inspect unless boom['ok'] == false && boom['error'].include?('kaboom')
+  fine = outbox_json(home, 'fine')
+  raise fine.inspect unless fine['ok'] == true
+end
+
+check('atomic_write and read_json') do
+  dir = Dir.mktmpdir
+  file = File.join(dir, 'deep', 'state.json')
+  AtelierBridge.atomic_write(file, "厨房\n")
+  raise unless File.read(file, encoding: 'UTF-8') == "厨房\n"
+  AtelierBridge.atomic_write(file, "overwritten\n")
+  raise unless File.read(file, encoding: 'UTF-8') == "overwritten\n"
+  raise unless Dir.glob(File.join(dir, 'deep', '*')).length == 1
+  raise unless AtelierBridge.read_json(File.join(dir, 'missing.json')).nil?
+  bad = File.join(dir, 'bad.json')
+  File.write(bad, '{nope')
+  raise unless AtelierBridge.read_json(bad).nil?
+  ok = File.join(dir, 'ok.json')
+  File.write(ok, JSON.generate({ 'k' => '厨房' }))
+  raise unless AtelierBridge.read_json(ok) == { 'k' => '厨房' }
+end
+
+check('poller heartbeat tolerates no active model') do
+  home = Dir.mktmpdir
+  poller = AtelierBridge::Poller.new(home: home, adapter: StubAdapter.new(nil))
+  raise unless poller.tick! == :active
+  status = JSON.parse(File.read(File.join(home, 'status.json')))
+  raise status.inspect unless status['modelTitle'].nil? && status['modelPath'].nil?
+end
+
 puts "\n#{$count - $failures.length}/#{$count} passed"
 exit($failures.empty? ? 0 : 1)
