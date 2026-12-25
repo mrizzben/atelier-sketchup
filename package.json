@@ -1,0 +1,10 @@
+{
+  "name": "atelier-sketchup",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Coding-agent skill that drives a live SketchUp model through a file-drop bridge",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "test": "node --test test/*.test.js && ruby test/handler_test.rb && ruby -c extension/atelier_bridge.rb"
+  }
+}
