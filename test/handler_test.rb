@@ -57,11 +57,31 @@ class StubEntity
   end
 end
 
+class StubView
+  attr_reader :calls
+  attr_accessor :result
+
+  def initialize(result = true)
+    @result = result
+    @calls = []
+  end
+
+  def write_image(**opts)
+    @calls << opts
+    if @result
+      FileUtils.mkdir_p(File.dirname(opts[:filename]))
+      File.binwrite(opts[:filename], 'PNGDATA' * 10)
+    end
+    @result
+  end
+end
+
 class StubModel
-  attr_accessor :entities, :title, :path, :layers, :materials, :pages, :selection, :bounds
+  attr_accessor :entities, :title, :path, :layers, :materials, :pages, :selection, :bounds,
+                :active_view, :operation_log, :operation_labels, :save_calls, :saved_to, :save_result
 
   def initialize(entities:, title: 'Kitchen', path: nil, layers: [], materials: [],
-                 pages: [], selection: [], bounds: nil)
+                 pages: [], selection: [], bounds: nil, active_view: StubView.new)
     @entities = entities
     @title = title
     @path = path
@@ -70,6 +90,36 @@ class StubModel
     @pages = pages
     @selection = selection
     @bounds = bounds
+    @active_view = active_view
+    @operation_log = []
+    @operation_labels = []
+    @save_calls = []
+    @saved_to = nil
+    @save_result = true
+  end
+
+  def start_operation(label = nil, _flag = nil)
+    @operation_log << :start_operation
+    @operation_labels << label
+    true
+  end
+
+  def commit_operation
+    @operation_log << :commit_operation
+    true
+  end
+
+  def abort_operation
+    @operation_log << :abort_operation
+    true
+  end
+
+  def save(path = nil)
+    @save_calls << path
+    return false unless @save_result
+    @saved_to = path || @path
+    @path = path if path
+    true
   end
 end
 
@@ -244,6 +294,115 @@ check('entities.list handles non-ASCII tag and zero-size bounds') do
   parsed = JSON.parse(JSON.generate(res['result']))
   raise unless parsed['rows'][0]['tag'] == '厨房'
   raise unless parsed['rows'][0]['bounds_mm']['size'] == [0.0, 0.0, 0.0]
+end
+
+# --- Task 3: write tools ---
+
+check('script.run success commits with label and reports delta') do
+  model = build_fixture
+  res = handle(model, 'script.run', { 'ruby' => "model.entities << :new_entity; 'ok'" })
+  raise res.inspect unless res['ok']
+  raise res['result'].inspect unless res['result']['value'] == '"ok"' && res['result']['entitiesDelta'] == 1
+  raise model.operation_log.inspect unless model.operation_log == [:start_operation, :commit_operation]
+  raise model.operation_labels.inspect unless model.operation_labels == ['Atelier']
+
+  model2 = build_fixture
+  res = handle(model2, 'script.run', { 'ruby' => "model.entities << :new_entity; 'ok'", 'label' => 'Add wall' })
+  raise res.inspect unless res['ok']
+  raise model2.operation_labels.inspect unless model2.operation_labels == ['Add wall']
+end
+
+check('script.run failure aborts and caps backtrace') do
+  model = build_fixture
+  res = handle(model, 'script.run', { 'ruby' => "raise 'boom'" })
+  raise res.inspect unless res['ok'] == false && res['error'].include?('boom')
+  raise res.inspect unless res['backtrace'].is_a?(Array) && res['backtrace'].length <= 5 && !res['backtrace'].empty?
+  raise model.operation_log.inspect unless model.operation_log == [:start_operation, :abort_operation]
+end
+
+check('script.run caps value at 2000 and rejects missing ruby') do
+  model = build_fixture
+  res = handle(model, 'script.run', { 'ruby' => "'x' * 5000" })
+  raise res.inspect unless res['ok'] && res['result']['value'].length == 2000
+
+  model = build_fixture
+  res = handle(model, 'script.run', {})
+  raise res.inspect unless res['ok'] == false
+  res = handle(model, 'script.run', { 'ruby' => '   ' })
+  raise res.inspect unless res['ok'] == false && model.operation_log.empty?
+end
+
+check('script.run binding exposes model') do
+  res = handle(build_fixture, 'script.run', { 'ruby' => 'model.title' })
+  raise res.inspect unless res['ok'] && res['result']['value'].include?('厨房')
+end
+
+check('model.save rules') do
+  model = build_fixture(path: nil)
+  res = handle(model, 'model.save', {})
+  raise res.inspect unless res['ok'] == false && res['error'] =~ /path/i && model.save_calls.empty?
+
+  dir = Dir.mktmpdir
+  target = File.join(dir, 'plan.skp')
+  res = handle(model, 'model.save', { 'path' => target })
+  raise res.inspect unless res['ok'] && res['result']['saved'] == true
+  raise model.save_calls.inspect unless model.save_calls == [target]
+
+  # Saved model: same path -> save() with no args
+  model.save_calls.clear
+  res = handle(model, 'model.save', { 'path' => model.path })
+  raise res.inspect unless res['ok'] && model.save_calls == [nil]
+
+  # Saved model: no path -> save() with no args
+  model.save_calls.clear
+  res = handle(model, 'model.save', {})
+  raise res.inspect unless res['ok'] && model.save_calls == [nil]
+
+  # Saved model: different existing path -> refuse
+  other = File.join(dir, 'other.skp')
+  File.write(other, 'x')
+  model.save_calls.clear
+  res = handle(model, 'model.save', { 'path' => other })
+  raise res.inspect unless res['ok'] == false && res['error'] =~ /refus/i && model.save_calls.empty?
+
+  # save returning false -> ok:false
+  model.save_result = false
+  res = handle(model, 'model.save', {})
+  raise res.inspect unless res['ok'] == false
+end
+
+check('view.screenshot defaults, explicit size, backslash path, errors') do
+  dir = Dir.mktmpdir
+  path = File.join(dir, 'shot.png')
+  model = build_fixture
+  res = handle(model, 'view.screenshot', { 'path' => path })
+  raise res.inspect unless res['ok']
+  raise res['result'].inspect unless res['result']['path'] == path && res['result']['bytes'] == File.size(path)
+  call = model.active_view.calls.last
+  raise call.inspect unless call == { filename: path, width: 1200, height: 800, antialias: true, transparent: false }
+
+  model2 = build_fixture
+  res = handle(model2, 'view.screenshot', { 'path' => path, 'width' => 640, 'height' => 480 })
+  raise res.inspect unless res['ok']
+  call = model2.active_view.calls.last
+  raise call.inspect unless call[:width] == 640 && call[:height] == 480
+
+  # Windows-style path survives on non-Windows (expand relative to a temp cwd)
+  win_path = 'C:\\Users\\José\\Día 1\\shot.png'
+  model3 = build_fixture
+  Dir.chdir(dir) do
+    res = handle(model3, 'view.screenshot', { 'path' => win_path })
+    raise res.inspect unless res['ok']
+    call = model3.active_view.calls.last
+    raise call.inspect unless call[:filename].end_with?(win_path)
+  end
+
+  res = handle(build_fixture, 'view.screenshot', {})
+  raise res.inspect unless res['ok'] == false
+  bad = build_fixture
+  bad.active_view.result = false
+  res = handle(bad, 'view.screenshot', { 'path' => File.join(dir, 'nope.png') })
+  raise res.inspect unless res['ok'] == false
 end
 
 puts "\n#{$count - $failures.length}/#{$count} passed"

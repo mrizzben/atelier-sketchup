@@ -18,6 +18,14 @@ module AtelierBridge
   class AgentError < StandardError; end
   class NoActiveModelError < AgentError; end
 
+  class ScriptFailed < AgentError
+    attr_reader :backtrace_lines
+    def initialize(message, backtrace_lines)
+      super(message)
+      @backtrace_lines = backtrace_lines
+    end
+  end
+
   # Reads a SketchUp-model-like object (or stub) without touching the live model.
   class ModelReader
     def initialize(model, max_entities: 50_000)
@@ -90,6 +98,13 @@ module AtelierBridge
       }
     end
 
+    # Counts entities visited recursively (instance-expanded), capped at the guard.
+    def entity_count
+      state = { count: 0 }
+      count_walk(@model.entities, state)
+      state[:count]
+    end
+
     # Yields id path, entity, depth (1 = root), shared flag and enclosing definition name.
     # Returns true when the traversal guard stopped the walk.
     def each_node(depth_limit = 0, &block)
@@ -99,6 +114,20 @@ module AtelierBridge
     end
 
     private
+
+    def count_walk(entities, state)
+      return unless entities
+      entities.each do |ent|
+        return if state[:count] >= @max_entities
+        state[:count] += 1
+        next unless ent.respond_to?(:typename)
+        if ent.typename == 'Group' && ent.respond_to?(:entities)
+          count_walk(ent.entities, state)
+        elsif ent.typename == 'ComponentInstance' && ent.respond_to?(:definition) && ent.definition
+          count_walk(ent.definition.entities, state)
+        end
+      end
+    end
 
     def walk(entities, prefix, depth, shared, def_name, active_defs, depth_limit, state, &block)
       return unless entities
@@ -224,6 +253,8 @@ module AtelierBridge
         raise AgentError, 'args must be an object' unless args.is_a?(Hash)
         result = dispatch(tool, args)
         { 'id' => id, 'ok' => true, 'result' => result }
+      rescue ScriptFailed => e
+        { 'id' => id, 'ok' => false, 'error' => e.message, 'backtrace' => e.backtrace_lines }
       rescue AgentError => e
         { 'id' => id, 'ok' => false, 'error' => e.message }
       rescue => e
@@ -241,15 +272,86 @@ module AtelierBridge
         reader.list(args)
       when 'entity.inspect'
         reader.inspect_entity(args['id'])
+      when 'script.run'
+        run_script(active_model, args)
+      when 'model.save'
+        save_model(active_model, args)
+      when 'view.screenshot'
+        screenshot(active_model, args)
       else
         raise AgentError, "unknown tool: #{tool.inspect}; valid tools: #{TOOLS.join(', ')}"
       end
     end
 
-    def reader
+    def active_model
       model = @adapter.active_model
       raise NoActiveModelError, 'No active SketchUp model is open' unless model
-      ModelReader.new(model, max_entities: @max_entities)
+      model
+    end
+
+    def reader
+      ModelReader.new(active_model, max_entities: @max_entities)
+    end
+
+    def run_script(model, args)
+      code = args['ruby']
+      raise AgentError, 'missing "ruby" script' unless code.is_a?(String) && !code.strip.empty?
+      label = args['label'].is_a?(String) && !args['label'].empty? ? args['label'] : 'Atelier'
+      size_before = ModelReader.new(model, max_entities: @max_entities).entity_count
+      model.start_operation(label, true)
+      begin
+        value = eval_script(model, code)
+      rescue Exception => e
+        model.abort_operation
+        lines = (e.backtrace || []).first(5)
+        raise ScriptFailed.new("#{e.class}: #{e.message}", lines)
+      end
+      model.commit_operation
+      size_after = ModelReader.new(model, max_entities: @max_entities).entity_count
+      { 'value' => value.inspect[0, 2000], 'entitiesDelta' => size_after - size_before }
+    end
+
+    def eval_script(model, code)
+      eval(code, binding, '(atelier)', 1)
+    end
+
+    def save_model(model, args)
+      path = args['path']
+      current = model.path
+      untitled = current.nil? || current.to_s.empty?
+      if path.nil? || path.to_s.empty?
+        raise AgentError, 'model is untitled; pass a "path" to save' if untitled
+        raise AgentError, 'model.save returned false' unless model.save
+        return { 'saved' => true, 'path' => current }
+      end
+      expanded = File.expand_path(path)
+      if !untitled && expanded != File.expand_path(current)
+        raise AgentError, "refusing to save: model already has path #{current}; save to that path or omit path"
+      end
+      ok = untitled ? model.save(path) : model.save
+      raise AgentError, 'model.save returned false' unless ok
+      { 'saved' => true, 'path' => path }
+    end
+
+    def screenshot(model, args)
+      path = args['path']
+      raise AgentError, 'missing "path" for screenshot' unless path.is_a?(String) && !path.empty?
+      width = int_arg(args['width'], 1200, 'width')
+      height = int_arg(args['height'], 800, 'height')
+      expanded = File.expand_path(path)
+      ok = model.active_view.write_image(
+        filename: expanded, width: width, height: height, antialias: true, transparent: false
+      )
+      raise AgentError, 'view.write_image returned false' unless ok
+      raise AgentError, "screenshot file was not written: #{expanded}" unless File.exist?(expanded)
+      { 'path' => expanded, 'bytes' => File.size(expanded) }
+    end
+
+    def int_arg(value, default, name)
+      return default if value.nil?
+      Integer(value)
+    rescue ArgumentError, TypeError
+      raise AgentError, "invalid #{name}: #{value.inspect}"
     end
   end
 end
