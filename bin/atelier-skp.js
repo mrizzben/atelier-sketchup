@@ -17,6 +17,7 @@ const TOOLS = [
 ];
 
 const STALE_MS = 3000;
+const SU_VERSIONS = ["2026", "2025", "2024", "2023", "2022", "2021"];
 const INSTALL_HINT =
   "SketchUp bridge is not running. Install the extension with " +
   "`node <skill-root>/bin/atelier-skp.js install` and restart SketchUp.";
@@ -61,12 +62,77 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function parseSemver(v) {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(v == null ? "" : v));
+  return m ? { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]) } : null;
+}
+
+function checkVersion(extVersion, cliVersion = VERSION) {
+  const ext = parseSemver(extVersion);
+  const cli = parseSemver(cliVersion);
+  if (!ext || !cli || ext.major !== cli.major) return { ok: false, warn: null };
+  if (String(extVersion) !== String(cliVersion)) {
+    return { ok: true, warn: `extension ${extVersion} != CLI ${cliVersion}` };
+  }
+  return { ok: true, warn: null };
+}
+
+function pluginDirCandidates({ platform, home, appdata } = {}) {
+  if (platform === "darwin") {
+    return SU_VERSIONS.map((v) =>
+      path.posix.join(
+        home,
+        "Library/Application Support",
+        `SketchUp ${v}`,
+        "SketchUp",
+        "Plugins"
+      )
+    );
+  }
+  if (platform === "win32") {
+    return SU_VERSIONS.map((v) =>
+      path.win32.join(appdata, "SketchUp", `SketchUp ${v}`, "SketchUp", "Plugins")
+    );
+  }
+  return [];
+}
+
+function findPluginDir(ctx, existsFn = fs.existsSync) {
+  for (const dir of pluginDirCandidates(ctx)) {
+    if (existsFn(dir)) return dir;
+  }
+  return null;
+}
+
+function installExtension({ dir, platform, home, appdata, existsFn = fs.existsSync, source } = {}) {
+  const src = source || path.join(__dirname, "..", "extension", "atelier_bridge.rb");
+  const join = platform === "win32" ? path.win32.join : path.join;
+  let targetDir = dir;
+  if (!targetDir) {
+    targetDir = findPluginDir({ platform, home, appdata }, existsFn);
+    if (!targetDir) {
+      throw new Error("no SketchUp Plugins directory found; pass --dir <path>");
+    }
+  }
+  fs.mkdirSync(targetDir, { recursive: true });
+  const target = join(targetDir, "atelier_bridge.rb");
+  fs.copyFileSync(src, target);
+  return { dir: targetDir, source: src, target };
+}
+
 async function callTool({ home, tool, args, timeoutMs = 30000, pollMs = 30 }) {
   if (!TOOLS.includes(tool)) {
     throw new Error(`unknown tool "${tool}"; valid tools: ${TOOLS.join(", ")}`);
   }
-  const { alive } = readStatus(home);
+  const { alive, status } = readStatus(home);
   if (!alive) throw new Error(INSTALL_HINT);
+  const v = checkVersion(status.version);
+  if (!v.ok) {
+    throw new Error(
+      `extension ${status.version} != CLI ${VERSION} — run install and restart SketchUp`
+    );
+  }
+  if (v.warn) process.stderr.write(v.warn + "\n");
 
   const id = makeId();
   const inboxFile = path.join(home, "inbox", `${id}.json`);
@@ -145,6 +211,20 @@ async function main(argv) {
     }
     return 0;
   }
+  if (command === "install") {
+    try {
+      const res = flags.dir
+        ? installExtension({ dir: flags.dir })
+        : installExtension({ platform: process.platform, home: os.homedir(), appdata: process.env.APPDATA });
+      process.stdout.write(
+        `Installed extension to ${res.target}\nRestart SketchUp to load Atelier Bridge.\n`
+      );
+      return 0;
+    } catch (e) {
+      process.stderr.write(e.message + "\n");
+      return 1;
+    }
+  }
   if (command === "call") {
     const tool = positionals[1];
     const rawArgs = positionals[2] ?? "{}";
@@ -170,7 +250,7 @@ async function main(argv) {
     }
   }
   if (command) {
-    process.stderr.write(`unknown command "${command}"; use tools | status | call\n`);
+    process.stderr.write(`unknown command "${command}"; use tools | status | install | call\n`);
     return 1;
   }
   process.stderr.write("usage: atelier-skp.js <tools|status|call> ...\n");
@@ -185,6 +265,10 @@ module.exports = {
   makeId,
   readStatus,
   callTool,
+  checkVersion,
+  pluginDirCandidates,
+  findPluginDir,
+  installExtension,
   main,
 };
 

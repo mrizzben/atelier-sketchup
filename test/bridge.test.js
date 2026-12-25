@@ -161,3 +161,147 @@ test("makeId is deterministic", () => {
   assert.equal(id, "20261225-141233-abcdef");
   assert.match(id, /^\d{8}-\d{6}-[0-9a-f]{6}$/);
 });
+
+// --- Task 5: version check and install ---
+
+test("checkVersion compares majors and warns on same-major differences", () => {
+  const { checkVersion } = require("../bin/atelier-skp.js");
+  assert.deepEqual(checkVersion("1.2.0", "1.0.0"), {
+    ok: true,
+    warn: "extension 1.2.0 != CLI 1.0.0",
+  });
+  const bad = checkVersion("2.0.0", "1.0.0");
+  assert.equal(bad.ok, false);
+  assert.equal(bad.warn, null);
+  assert.deepEqual(checkVersion("1.0.0", "1.0.0"), { ok: true, warn: null });
+});
+
+test("pluginDirCandidates uses platform-specific newest-first paths", () => {
+  const { pluginDirCandidates } = require("../bin/atelier-skp.js");
+  const mac = pluginDirCandidates({ platform: "darwin", home: "/Users/ana" });
+  const i2026 = mac.findIndex((p) => p.includes("SketchUp 2026"));
+  const i2025 = mac.findIndex((p) => p.includes("SketchUp 2025"));
+  assert.ok(i2026 !== -1 && i2025 !== -1 && i2026 < i2025, mac.join("\n"));
+  assert.ok(mac[i2026].startsWith("/Users/ana/Library/Application Support/SketchUp 2026/SketchUp/Plugins"));
+
+  const win = pluginDirCandidates({
+    platform: "win32",
+    appdata: "C:\\Users\\José\\AppData\\Roaming",
+  });
+  const w2026 = win.find((p) => p.includes("2026"));
+  assert.equal(
+    w2026,
+    "C:\\Users\\José\\AppData\\Roaming\\SketchUp\\SketchUp 2026\\SketchUp\\Plugins"
+  );
+  assert.deepEqual(pluginDirCandidates({ platform: "linux" }), []);
+});
+
+test("findPluginDir picks newest existing candidate", () => {
+  const { pluginDirCandidates, findPluginDir } = require("../bin/atelier-skp.js");
+  const ctx = { platform: "darwin", home: "/Users/ana" };
+  const dirs = pluginDirCandidates(ctx);
+  const existing = new Set([dirs.find((d) => d.includes("2025"))]);
+  assert.equal(
+    findPluginDir(ctx, (p) => existing.has(p)),
+    dirs.find((d) => d.includes("2025"))
+  );
+  assert.equal(findPluginDir(ctx, () => false), null);
+});
+
+test("call rejects major version mismatch and warns on minor mismatch", async () => {
+  const home = makeHome();
+  let calls = 0;
+  const fake = startFakeExtension(
+    home,
+    (req) => {
+      calls++;
+      return { id: req.id, ok: true, result: { tool: req.tool, args: req.args } };
+    },
+    { version: "2.0.0" }
+  );
+  try {
+    const r = await runCliAsync(["call", "model.summary", "{}", "--home", home]);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /version|!=/i);
+    assert.match(r.stderr, /install/i);
+    assert.match(r.stderr, /restart/i);
+    assert.equal(calls, 0);
+    const inbox = path.join(home, "inbox");
+    assert.ok(!fs.existsSync(inbox) || fs.readdirSync(inbox).length === 0);
+  } finally {
+    fake.stop();
+  }
+
+  const home2 = makeHome();
+  const fake2 = startFakeExtension(
+    home2,
+    (req) => ({ id: req.id, ok: true, result: { tool: req.tool } }),
+    { version: "1.3.0" }
+  );
+  try {
+    const r = await runCliAsync(["call", "model.summary", "{}", "--home", home2]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /extension 1\.3\.0 != CLI 1\.0\.0/);
+    assert.equal(JSON.parse(r.stdout).ok, true);
+  } finally {
+    fake2.stop();
+  }
+});
+
+test("call timeout removes pending request and warns", async () => {
+  const home = makeHome();
+  const fake = startFakeExtension(home, () => undefined);
+  try {
+    const start = Date.now();
+    const r = await runCliAsync([
+      "call",
+      "model.summary",
+      "{}",
+      "--timeout",
+      "200",
+      "--home",
+      home,
+    ]);
+    const elapsed = Date.now() - start;
+    assert.equal(r.status, 1);
+    assert.ok(elapsed < 1000, `took ${elapsed}ms`);
+    assert.match(r.stderr, /may still have run/);
+    assert.match(r.stderr, /model\.summary/);
+    const inbox = path.join(home, "inbox");
+    assert.ok(!fs.existsSync(inbox) || fs.readdirSync(inbox).length === 0);
+  } finally {
+    fake.stop();
+  }
+});
+
+test("install --dir copies extension byte-for-byte and prints restart hint", () => {
+  const dir = path.join(makeHome(), "Plugins");
+  const r = runCli(["install", "--dir", dir]);
+  assert.equal(r.status, 0, r.stderr);
+  const target = path.join(dir, "atelier_bridge.rb");
+  const source = path.join(__dirname, "..", "extension", "atelier_bridge.rb");
+  assert.deepEqual(fs.readFileSync(target), fs.readFileSync(source));
+  assert.ok(r.stdout.includes(target));
+  assert.match(r.stdout, /restart sketchup/i);
+});
+
+test("installExtension writes to detected Windows appdata plugin dir", () => {
+  const { installExtension, pluginDirCandidates } = require("../bin/atelier-skp.js");
+  const tmp = makeHome();
+  const appdata = "C:\\Users\\José\\AppData\\Roaming";
+  const ctx = { platform: "win32", appdata };
+  const candidates = pluginDirCandidates(ctx);
+  const chosen = candidates.find((d) => d.includes("2026"));
+  const prev = process.cwd();
+  process.chdir(tmp);
+  try {
+    const res = installExtension({ ...ctx, existsFn: (p) => p === chosen });
+    assert.equal(res.dir, chosen);
+    assert.equal(res.target, chosen + "\\atelier_bridge.rb");
+    const source = path.join(__dirname, "..", "extension", "atelier_bridge.rb");
+    assert.deepEqual(fs.readFileSync(res.target), fs.readFileSync(source));
+  } finally {
+    process.chdir(prev);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
